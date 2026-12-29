@@ -60,6 +60,13 @@ class Store:
         with self._lock, self._db:
             self._db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, raw))
 
+    def set_many(self, values):
+        """Commit related settings together, or retain all their previous values."""
+        rows = [(key, json.dumps(value, ensure_ascii=False)) for key, value in values.items()]
+        with self._lock, self._db:
+            self._db.executemany(
+                "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rows)
+
     def get_secret(self, key):
         with self._lock:
             row = self._db.execute("SELECT value FROM secrets WHERE key=?", (key,)).fetchone()

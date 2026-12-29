@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import hashlib
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -46,6 +47,30 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             Store(self.path)
         self.assertFalse((self.path / "encryption.key").exists())
+
+    def test_set_many_rolls_back_ledger_when_settings_update_fails(self):
+        original = {"targets": [{"provider": "bring", "list_id": "synthetic-list"}]}
+        self.store.set("sync_settings", original)
+        with self.store._db:
+            self.store._db.execute("""CREATE TRIGGER reject_settings_update BEFORE UPDATE ON settings
+                WHEN NEW.key = 'sync_settings'
+                BEGIN SELECT RAISE(ABORT, 'Synthetic settings storage failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.set_many({"sync:synthetic-new-group": {"records": {}, "ignored": {}},
+                                 "sync_settings": {"targets": []}})
+        self.restart()
+        self.assertIsNone(self.store.get("sync:synthetic-new-group"))
+        self.assertEqual(self.store.get("sync_settings"), original)
+
+    def test_set_many_serializes_every_value_before_writing_and_persists_together(self):
+        self.store.set_many({"first": {"name": "Äpfel"}, "second": [1, 2]})
+        self.restart()
+        self.assertEqual(self.store.get("first"), {"name": "Äpfel"})
+        self.assertEqual(self.store.get("second"), [1, 2])
+        with self.assertRaises(TypeError):
+            self.store.set_many({"first": "must-not-be-written", "invalid": object()})
+        self.assertEqual(self.store.get("first"), {"name": "Äpfel"})
+        self.assertIsNone(self.store.get("invalid"))
 
     def test_password_is_hashed_and_checked_after_restart(self):
         self.assertTrue(self.store.setup_required())
