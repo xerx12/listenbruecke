@@ -378,6 +378,43 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertIn("recipe", a.items)
 
+    async def test_recipe_source_name_and_quantity_edits_flow_outward_without_recipe_writes(self):
+        a = FakeConnector(Item("recipe", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("copy", "Mehl", "250 g"))
+        await self.run_pair(a, b)
+        a.change("recipe", name="Dinkelmehl", description="500 g")
+        result = await self.run_pair(a, b)
+        self.assertTrue(result["ok"])
+        self.assertEqual(b.items["copy"].fields(), a.items["recipe"].fields())
+        self.assertEqual(result["providers"]["a"]["updated"], 0)
+        self.assertEqual(result["providers"]["b"]["updated"], 1)
+        self.assertFalse(a.calls)
+        self.restart()
+        again = await self.run_pair(a, b)
+        self.assertEqual((again["added"], again["updated"]), (0, 0))
+
+    async def test_recipe_source_quantity_and_remote_checkbox_merge_without_readonly_label_write(self):
+        a = FakeConnector(Item("recipe", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("copy", "Mehl", "250 g"))
+        await self.run_pair(a, b)
+        a.change("recipe", description="500 g")
+        b.change("copy", completed=True)
+        result = await self.run_pair(a, b)
+        self.assertTrue(result["ok"])
+        self.assertEqual(a.items["recipe"].fields(), {"name": "Mehl", "description": "500 g", "completed": True})
+        self.assertEqual(b.items["copy"].fields(), a.items["recipe"].fields())
+        self.assertEqual(a.calls, [("update", "recipe", {"completed": True})])
+
+    async def test_recipe_source_change_cannot_overwrite_another_protected_recipe(self):
+        a = FakeConnector(Item("a", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("b", "Mehl", "250 g", editable=False, deletable=False))
+        await self.run_pair(a, b)
+        a.change("a", description="500 g")
+        result = await self.run_pair(a, b)
+        self.assertFalse(result["ok"])
+        self.assertEqual((a.items["a"].description, b.items["b"].description), ("500 g", "250 g"))
+        self.assertFalse(a.calls + b.calls)
+
     async def test_unknown_create_adopts_one_candidate_after_restart_without_retry(self):
         a, b = FakeConnector(Item("a", "Milch", "1 l")), FakeConnector()
         b.fail_add_after_write = True

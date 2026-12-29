@@ -285,7 +285,9 @@ class SyncEngine:
                 save()  # Never resurrect an explicitly removed item.
 
             changed_fields = set(changes)
-            if changed_fields & {"name", "description"} and any(item and not item.editable for item in current.values()):
+            label_changes = {field: values[0] for field, values in changes.items() if field in {"name", "description"}}
+            if any(item and not item.editable and any(item.fields()[field] != value for field, value in label_changes.items())
+                   for item in current.values()):
                 conflict("Name oder Menge eines geschützten Rezeptbestandteils kann nicht zurückgeschrieben werden. Die Änderung bleibt zur Prüfung offen.")
                 continue
             if changed_fields:
@@ -321,8 +323,9 @@ class SyncEngine:
                     save()
                 elif record["dirty"].get(key):
                     fields = record["dirty"][key]
-                    values = {field: record["fields"][field] for field in fields}
-                    if all(item.fields().get(field) == value for field, value in values.items()):
+                    values = {field: record["fields"][field] for field in fields
+                              if item.fields().get(field) != record["fields"][field]}
+                    if not values:
                         record["dirty"].pop(key, None)
                         record["views"][key] = item.fields()
                         save()
