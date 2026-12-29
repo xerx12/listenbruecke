@@ -1,5 +1,13 @@
 # Änderungen
 
+## 0.4.1
+
+- Verbundene, noch nicht ausgewählte Anbieter ausdrücklich als nicht am Abgleich beteiligt anzeigen.
+- Nach Verbindungstests auf die Listenauswahl und einen gegebenenfalls pausierten Abgleich hinweisen.
+- Beim Hinzufügen weiterer Listen bestehende Artikelzuordnungen und offene Schreibvorgänge erhalten.
+- Bereits vorhandene Artikel einer neu hinzugefügten Liste ohne doppelte Kopien zuordnen.
+- Änderungen an Rezeptzutaten aus ihrer geschützten Quelle an andere Listen weitergeben.
+
 ## 0.4.0
 
 - Google Keep als optionalen Anbieter mit verschlüsselt gespeichertem Master-Token verbinden.
