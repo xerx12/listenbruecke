@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 
 from listenbruecke.main import COOKIE, create_app
 from listenbruecke.models import ConnectorError, Item, ShoppingList
+from listenbruecke.bridge import TARGET as BRIDGE_TARGET
+from listenbruecke.sync import SyncEngine
 
 
 class FakeConnector:
@@ -171,6 +173,195 @@ def test_settings_and_manual_sync_preserve_running_configuration(instance):
     assert client.get("/api/settings").json() == settings
     assert client.get("/api/status").json()["sync"]["items_synced"] == 1
     assert app.state.service.store.get("sync_settings") == settings
+
+
+def test_last_sync_receipt_contains_only_counts_without_shopping_list_contents(instance):
+    app, client, clients = instance
+    setup(client)
+    for provider in ("bring", "homeassistant"):
+        configure(client, provider)
+    targets = [{"provider": provider, "list_id": "list"} for provider in ("bring", "homeassistant")]
+    assert client.put("/api/settings", json={"targets": targets}).status_code == 200
+    clients["bring"].items["synthetic-private-a"] = Item("synthetic-private-a", "Synthetischer Apfel", "1 Stück")
+    clients["homeassistant"].items["synthetic-private-b"] = Item("synthetic-private-b", "Synthetisches Brot", "2 Stück")
+    assert client.post("/api/sync", json={}).status_code == 202
+    async def completed():
+        await app.state.service.manual_task
+    client.portal.call(completed)
+    receipt = client.get("/api/status").json()["sync"]["last_result"]
+    assert receipt["ok"] and receipt["added"] == 2
+    assert receipt["providers"] == {
+        "bring": {"read": 1, "added": 1, "updated": 0, "removed": 0},
+        "homeassistant": {"read": 1, "added": 1, "updated": 0, "removed": 0},
+    }
+    serialized = json.dumps(receipt, ensure_ascii=False)
+    assert all(value not in serialized for value in (
+        "Synthetischer Apfel", "Synthetisches Brot", "synthetic-private-a", "synthetic-private-b", "1 Stück", "2 Stück"))
+    assert app.state.service.store.get("sync_metrics")["last_result"] == receipt
+    async def fail_read(list_id):
+        raise ConnectorError("Synthetischer Abruffehler.")
+    clients["bring"].get_items = fail_read
+    assert client.post("/api/sync", json={}).status_code == 202
+    client.portal.call(completed)
+    status = client.get("/api/status").json()["sync"]
+    assert status["last_error"] and status["last_result"] is None
+
+
+def prepare_cookidoo_extension(app, client):
+    """Set up synthetic, independently selected sources and a new Cookidoo list."""
+    configure(client, "bring")
+    app.state.service.store.set_secret("alexa", {"email": "synthetic@example.test", "login_data": {"session": "SYNTHETIC"}})
+    assert client.post("/api/connections/alexa/test", json={}).json()["connected"]
+    assert client.put("/api/connections/cookidoo", json={"email": "synthetic@example.test", "password": "SYNTHETIC"}).status_code == 200
+    async def shopping_lists():
+        return [ShoppingList("shopping", "Cookidoo-Einkaufsliste")]
+    async def prepare():
+        connector = await app.state.service.connector("cookidoo")
+        connector.test_connection = shopping_lists
+    client.portal.call(prepare)
+    assert client.post("/api/connections/cookidoo/test", json={}).json()["connected"]
+    return [{"provider": provider, "list_id": "list"} for provider in ("bring", "alexa")]
+
+
+def extension_ledger():
+    """A durable group carrying removals and an unconfirmed earlier write."""
+    fields = {"name": "Milch", "description": "1 l", "completed": False}
+    return {"records": {"synthetic-record": {
+        "fields": fields, "refs": {"bring:list": "bring-existing", "alexa:list": "alexa-existing"},
+        "views": {"bring:list": fields, "alexa:list": fields}, "dirty": {},
+        "suppressed": ["alexa:list"], "retired": False,
+        "creating": {"bring:list": {"before": ["bring-existing"], "fields": fields}},
+    }}, "ignored": {"bring:list": ["historical-purchase"]}}
+
+
+@pytest.mark.parametrize("native_bridge", [False, True])
+def test_settings_adding_cookidoo_preserves_existing_ledger_and_native_target(instance, native_bridge):
+    app, client, _ = instance
+    setup(client)
+    old_targets = prepare_cookidoo_extension(app, client)
+    store = app.state.service.store
+    if native_bridge:
+        assert client.post("/api/integration/token", json={}).status_code == 200
+    old_settings = {"enabled": True, "targets": old_targets, "interval_seconds": 120, "propagate_deletions": True}
+    assert client.put("/api/settings", json=old_settings).status_code == 200
+    effective_old = old_targets + ([dict(BRIDGE_TARGET)] if native_bridge else [])
+    new_targets = old_targets + [{"provider": "cookidoo", "list_id": "shopping"}]
+    effective_new = new_targets + ([dict(BRIDGE_TARGET)] if native_bridge else [])
+    engine = SyncEngine(store)
+    ledger = extension_ledger()
+    store.set(engine.state_key(effective_old), ledger)
+    response = client.put("/api/settings", json={**old_settings, "targets": new_targets})
+    assert response.status_code == 200, response.text
+    migrated = store.get(engine.state_key(effective_new))
+    assert migrated is not None
+    for key, value in ledger["records"]["synthetic-record"].items():
+        assert migrated["records"]["synthetic-record"][key] == value
+    assert migrated["ignored"]["bring:list"] == ["historical-purchase"]
+    assert store.get(engine.state_key(effective_old)) == ledger
+    assert app.state.service.provider("cookidoo")["selected"]
+    if native_bridge:
+        assert store.get(engine.state_key(new_targets)) is None
+
+
+def test_settings_extension_commits_selection_without_overwriting_existing_destination(instance):
+    app, client, _ = instance
+    setup(client)
+    targets = prepare_cookidoo_extension(app, client)
+    assert client.put("/api/settings", json={"targets": targets}).status_code == 200
+    store = app.state.service.store
+    engine = SyncEngine(store)
+    store.set(engine.state_key(targets), extension_ledger())
+    proposed = targets + [{"provider": "cookidoo", "list_id": "shopping"}]
+    existing = {"records": {}, "ignored": {"cookidoo:shopping": ["synthetic-historical-id"]}}
+    store.set(engine.state_key(proposed), existing)
+    response = client.put("/api/settings", json={"targets": proposed, "enabled": True})
+    assert response.status_code == 200
+    assert store.get(engine.state_key(proposed)) == existing
+    assert store.get("sync_settings")["targets"] == proposed
+    assert store.get("sync_settings")["enabled"] is True
+
+
+@pytest.mark.parametrize("invalid", ["unknown_provider", "unknown_list", "not_connected", "mirror"])
+def test_invalid_extension_does_not_copy_ledger_or_change_settings(instance, monkeypatch, invalid):
+    app, client, _ = instance
+    setup(client)
+    old_targets = prepare_cookidoo_extension(app, client)
+    settings = {"enabled": True, "targets": old_targets}
+    assert client.put("/api/settings", json=settings).status_code == 200
+    store = app.state.service.store
+    original_settings = store.get("sync_settings")
+    engine = SyncEngine(store)
+    ledger = extension_ledger()
+    store.set(engine.state_key(old_targets), ledger)
+    target = {"provider": "cookidoo", "list_id": "shopping"}
+    if invalid == "unknown_provider":
+        target["provider"] = "unknown"
+    elif invalid == "unknown_list":
+        target["list_id"] = "not-this-list"
+    elif invalid == "not_connected":
+        app.state.service.provider_status["cookidoo"]["connected"] = False
+    else:
+        async def reject_mirror(targets):
+            raise ConnectorError("Synthetischer Listenspiegel wurde erkannt.")
+        monkeypatch.setattr(app.state.service, "validate_target_mirrors", reject_mirror)
+    calls = []
+    def no_copy(*args):
+        calls.append(args)
+        raise AssertionError("Invalid settings must be rejected before copying a group")
+    monkeypatch.setattr(SyncEngine, "extend_targets", no_copy)
+    proposed = old_targets + [target]
+    response = client.put("/api/settings", json={**settings, "targets": proposed})
+    assert response.status_code == 400
+    assert calls == []
+    assert store.get(engine.state_key(old_targets)) == ledger
+    assert store.get(engine.state_key(proposed)) is None
+    assert store.get("sync_settings") == original_settings
+
+
+@pytest.mark.parametrize("fail_on", ["settings", "destination"])
+def test_settings_extension_storage_failure_never_commits_orphaned_ledger(instance, fail_on):
+    app, client, _ = instance
+    setup(client)
+    targets = prepare_cookidoo_extension(app, client)
+    assert client.put("/api/settings", json={"targets": targets}).status_code == 200
+    store = app.state.service.store
+    original_settings = store.get("sync_settings")
+    ledger = extension_ledger()
+    engine = SyncEngine(store)
+    store.set(engine.state_key(targets), ledger)
+    proposed = targets + [{"provider": "cookidoo", "list_id": "shopping"}]
+    with store._db:
+        if fail_on == "settings":
+            store._db.execute("""CREATE TRIGGER reject_settings_update BEFORE UPDATE ON settings
+                WHEN NEW.key = 'sync_settings'
+                BEGIN SELECT RAISE(ABORT, 'Synthetic settings storage failure'); END""")
+        else:
+            destination = engine.state_key(proposed)
+            store._db.execute(f"""CREATE TRIGGER reject_destination BEFORE INSERT ON settings
+                WHEN NEW.key = '{destination}'
+                BEGIN SELECT RAISE(ABORT, 'Synthetic ledger storage failure'); END""")
+    response = client.put("/api/settings", json={"targets": proposed})
+    assert response.status_code == 500
+    assert store.get(engine.state_key(proposed)) is None
+    assert store.get(engine.state_key(targets)) == ledger
+    assert store.get("sync_settings") == original_settings
+
+
+@pytest.mark.parametrize("change", ["remove", "replace", "reorder", "replace_list_and_add_provider"])
+def test_settings_only_extensions_copy_existing_ledger(instance, monkeypatch, change):
+    app, client, _ = instance
+    setup(client)
+    targets = prepare_cookidoo_extension(app, client)
+    assert client.put("/api/settings", json={"targets": targets}).status_code == 200
+    proposed = (targets[:1] if change == "remove" else list(reversed(targets)) if change == "reorder"
+                else [targets[0], {"provider": "cookidoo", "list_id": "shopping"}])
+    if change == "replace_list_and_add_provider":
+        app.state.service.provider_status["alexa"]["lists"].append({"id": "other", "name": "Andere Liste"})
+        proposed = [targets[0], {"provider": "alexa", "list_id": "other"}, {"provider": "cookidoo", "list_id": "shopping"}]
+    calls = []
+    monkeypatch.setattr(SyncEngine, "extend_targets", lambda *args: calls.append(args))
+    assert client.put("/api/settings", json={"targets": proposed}).status_code == 200
+    assert calls == []
 
 
 def test_manual_sync_is_async_blocks_duplicates_and_reports_progress(instance):

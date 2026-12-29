@@ -173,7 +173,7 @@ class Service:
             self._sync_running = True
             settings = self.settings()
             metrics = self.store.get("sync_metrics", {})
-            metrics.update({"last_run": now(), "last_error": None})
+            metrics.update({"last_run": now(), "last_error": None, "last_result": None})
             self.store.set("sync_metrics", metrics)
             try:
                 targets = list(settings["targets"])
@@ -193,6 +193,7 @@ class Service:
                               "error": None, "last_test": now()}
                     self.provider_status[provider] = status
                     self.store.set("provider_status:" + provider, status)
+                metrics["last_result"] = result
                 metrics["items_synced"] = metrics.get("items_synced", 0) + result["added"] + result["updated"]
                 if result["ok"]:
                     metrics["last_success"] = now()
@@ -754,7 +755,19 @@ def create_app(data_dir=None, *, factory=None, background=True):
             if settings["enabled"] and total_targets < 2:
                 raise HTTPException(400, "Für den automatischen Abgleich mindestens zwei Listen auswählen.")
             await service.validate_target_mirrors(settings["targets"])
-            service.store.set("sync_settings", settings)
+            old_targets = list(service.settings()["targets"])
+            new_targets = list(settings["targets"])
+            if service.store.get("ha_integration", {}).get("enabled"):
+                old_targets.append(dict(BRIDGE_TARGET))
+                new_targets.append(dict(BRIDGE_TARGET))
+            old_keys = {(target["provider"], target["list_id"]) for target in old_targets}
+            new_keys = {(target["provider"], target["list_id"]) for target in new_targets}
+            if old_keys < new_keys:
+                # Preserve write intentions and explicit removals when adding
+                # sources. Replacing/removing a source keeps its own group.
+                SyncEngine(service.store).extend_targets(old_targets, new_targets, settings=settings)
+            else:
+                service.store.set("sync_settings", settings)
             service.store.event("info", "Automatischer Abgleich aktiviert." if settings["enabled"] else "Einstellungen gespeichert; automatischer Abgleich pausiert.")
             service.wakeup.set()
         return settings
