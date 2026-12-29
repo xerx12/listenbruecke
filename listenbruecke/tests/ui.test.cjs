@@ -144,6 +144,9 @@ test("local setup, provider connections, optional HA list, sync, and ingress lay
     await page.locator('#cookidoo-form button[type="submit"]').click();
     await page.locator('[data-provider-pill="cookidoo"]').filter({ hasText: "Verbunden" }).waitFor();
     assert.equal(await page.locator("#cookidoo-password").inputValue(), "");
+    assert.match(await page.locator('[data-provider-participation="cookidoo"]').textContent(), /noch nicht im Abgleich/);
+    assert.equal(await page.locator('[data-provider-card="cookidoo"] .provider-card-link').getAttribute("href"), "#lists");
+    assert.match(await page.locator("#toast-message").textContent(), /Einkaufsliste.*aus.*speichere/);
     assert.deepEqual(calls.find((call) => call.endpoint === "connections/cookidoo" && call.method === "PUT").body, { email: "synthetic@example.invalid", password: "synthetic-cookidoo-password", country: "de", language: "de-DE" });
 
     const popupPromise = page.waitForEvent("popup");

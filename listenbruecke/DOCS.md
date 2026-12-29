@@ -89,6 +89,13 @@ Cookidoo-Kontos sowie dessen Land und Sprache angeben, beispielsweise `de` und
 werden die Sitzungstoken verschlüsselt gespeichert und das anfängliche Passwort
 entfernt. Bei abgelaufener oder widerrufener Sitzung erneut anmelden.
 
+**„Verbunden“ bedeutet noch nicht „wird abgeglichen“.** Unter **Listen & Abgleich**
+für Cookidoo ausdrücklich **Cookidoo-Einkaufsliste** statt **Nicht abgleichen** wählen
+und **Einstellungen speichern** drücken. Der automatische Abgleich muss eingeschaltet
+sein. Ein reiner Verbindungstest verändert diese Auswahl nicht. Beim erneuten Speichern
+der Zugangsdaten eines bereits ausgewählten Kontos wird der Abgleich pausiert;
+anschließend bei Bedarf wieder aktivieren.
+
 Die gemeinsame **Cookidoo-Einkaufsliste** umfasst Rezeptzutaten und freie Zusatzkäufe.
 Neue Artikel werden als Zusatzkäufe angelegt; diese lassen sich ändern, abhaken
 und löschen. Rezeptzutaten unterstützen ausschließlich den Erledigt-Status.

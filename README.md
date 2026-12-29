@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/xerx12/listenbruecke/actions/workflows/tests.yml"><img src="https://github.com/xerx12/listenbruecke/actions/workflows/tests.yml/badge.svg" alt="Automatisierte Tests"></a>
-  &nbsp; <strong>v0.4.0 · experimentell</strong> &nbsp; · &nbsp; <a href="LICENSE">MIT-Lizenz</a>
+  &nbsp; <strong>v0.4.1 · experimentell</strong> &nbsp; · &nbsp; <a href="LICENSE">MIT-Lizenz</a>
 </p>
 
 ![Listenbrücke: Übersicht der Verbindungen und des Abgleichs, ohne persönliche Kontodaten](docs/assets/interface.png)
@@ -57,7 +57,7 @@ Liste bildet dann die zweite Seite des Abgleichs.
 
 ## Stand
 
-**Version 0.4.0 ist experimentell.** Tests prüfen die Anbieter-Anbindungen und den
+**Version 0.4.1 ist experimentell.** Tests prüfen die Anbieter-Anbindungen und den
 Abgleich mit simulierten Antworten sowie die echte lokale Weboberfläche mit
 synthetischen Konten. Anmeldung und vollständiger Abgleich müssen zusätzlich mit
 den eigenen Konten geprüft werden. Die inoffiziellen Anbieter-Schnittstellen können
@@ -80,8 +80,9 @@ geschützt. Freie Einträge unterstützen Anlegen, Ändern, Abhaken und Löschen
 
 Alle Anbieter sind optional. Unter **Verbindungen** nur die eigenen Konten
 anmelden und testen, anschließend die gewünschten Listen auswählen. Google Keep
-und Cookidoo sind neue, experimentelle Anbindungen; sie wurden mit simulierten
-Anbieterantworten geprüft, noch nicht mit einem echten Google- oder Cookidoo-Konto.
+und Cookidoo verwenden inoffizielle Schnittstellen. Die automatisierten Tests arbeiten
+mit simulierten Anbieterantworten; ein erfolgreicher Verbindungstest allein aktiviert
+den Abgleich noch nicht.
 
 **Google Keep:** Die Google-/Assistant-Einkaufsliste liegt inzwischen in Keep
 ([Google-Hilfe](https://support.google.com/assistant/answer/14171370)). Der optionale

@@ -1,5 +1,5 @@
 name: Listenbrücke
-version: "0.4.0"
+version: "0.4.1"
 slug: listenbruecke
 description: Optionale Einkaufslisten von Bring!, MC, Alexa, Google Keep, Cookidoo und HA abgleichen
 arch:

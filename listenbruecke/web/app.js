@@ -257,9 +257,14 @@
       card.querySelector(".provider-icon use").setAttribute("href", `#icon-${provider.icon}`);
       card.querySelector("h3").textContent = provider.name;
       card.querySelector(".provider-card-description").textContent = provider.description;
-      card.querySelector(".provider-card-link").addEventListener("click", () => {
-        setTimeout(() => $("connection-" + provider.id).scrollIntoView({ block: "start", behavior: "smooth" }), 30);
+      card.querySelector(".provider-card-link").addEventListener("click", (event) => {
+        const target = event.currentTarget.hash === "#lists" ? "list-" + provider.id : "connection-" + provider.id;
+        setTimeout(() => $(target).scrollIntoView({ block: "center", behavior: "smooth" }), 30);
       });
+      const participation = document.createElement("p");
+      participation.className = "form-hint provider-participation";
+      participation.dataset.providerParticipation = provider.id;
+      $("connection-" + provider.id).append(participation);
       $("provider-cards").append(card);
       const row = $("list-selector-template").content.firstElementChild.cloneNode(true);
       row.querySelector(".provider-icon").classList.add(provider.className);
@@ -283,7 +288,15 @@
       const info = connectionState(provider);
       const card = document.querySelector(`[data-provider-card="${meta.id}"]`);
       setPill(card.querySelector(".pill"), info);
-      card.querySelector(".provider-card-link span").textContent = provider?.connected ? "Verbindung ansehen" : provider?.configured ? "Verbindung prüfen" : "Jetzt verbinden";
+      const selected = selectedTargets().some((target) => target.provider === meta.id);
+      const needsSelection = provider?.connected && !selected;
+      card.querySelector(".provider-card-link").href = needsSelection ? "#lists" : "#connections";
+      card.querySelector(".provider-card-link span").textContent = needsSelection ? "Zum Abgleich auswählen" : provider?.connected ? "Verbindung ansehen" : provider?.configured ? "Verbindung prüfen" : "Jetzt verbinden";
+      const participation = document.querySelector(`[data-provider-participation="${meta.id}"]`);
+      participation.hidden = !provider?.configured;
+      participation.textContent = needsSelection ? "Verbunden, aber noch nicht im Abgleich. Unter „Listen & Abgleich“ die Einkaufsliste auswählen und die Einstellungen speichern."
+        : selected ? state.settings?.enabled ? "Diese Einkaufsliste ist für den automatischen Abgleich ausgewählt." : "Diese Einkaufsliste ist ausgewählt. Der automatische Abgleich ist pausiert."
+        : "Dieses Konto nimmt noch nicht am Abgleich teil.";
       setPill(document.querySelector(`[data-provider-pill="${meta.id}"]`), info);
       const error = document.querySelector(`[data-provider-error="${meta.id}"]`);
       error.textContent = typeof provider?.error === "string" ? provider.error : "";
@@ -395,7 +408,9 @@
     const card = document.querySelector('[data-provider-card="alexa"]');
     if (!card) return;
     setPill(card.querySelector(".pill"), info);
-    card.querySelector(".provider-card-link span").textContent = active ? "Anmeldung ansehen" : provider?.connected ? "Verbindung ansehen" : provider?.configured ? "Verbindung prüfen" : "Jetzt verbinden";
+    const needsSelection = provider?.connected && !selectedTargets().some((target) => target.provider === "alexa");
+    card.querySelector(".provider-card-link").href = !active && needsSelection ? "#lists" : "#connections";
+    card.querySelector(".provider-card-link span").textContent = active ? "Anmeldung ansehen" : needsSelection ? "Zum Abgleich auswählen" : provider?.connected ? "Verbindung ansehen" : provider?.configured ? "Verbindung prüfen" : "Jetzt verbinden";
   }
 
   function resetAlexaAuth() {
@@ -687,7 +702,8 @@
     const provider = result?.provider || result;
     if (provider?.connected === false || provider?.error) throw new Error(errorMessage(provider.error || "Die Verbindung konnte nicht hergestellt werden."));
     const name = PROVIDERS.find((entry) => entry.id === id)?.name || "Konto";
-    toast(`${name}: Verbindung erfolgreich geprüft.`);
+    const selected = selectedTargets().some((target) => target.provider === id);
+    toast(`${name}: Verbindung erfolgreich geprüft.` + (!selected ? " Wähle die Einkaufsliste unter „Listen & Abgleich“ aus und speichere die Einstellungen." : !state.settings?.enabled ? " Der automatische Abgleich ist pausiert. Aktiviere ihn unter „Listen & Abgleich“." : ""));
     return result;
   }
 

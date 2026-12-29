@@ -1,6 +1,7 @@
 """Durable reconciliation tests using independent in-memory provider lists."""
 
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -178,6 +179,188 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.run_pair(a, b, propagate_deletions=True))["added"], 0)
         self.assertFalse(a.items or b.items)
 
+    async def test_extension_preserves_exact_ledger_and_never_overwrites_a_destination(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        old_key = self.engine.state_key(self.targets)
+        state = self.store.get(old_key)
+        record = next(iter(state["records"].values()))
+        record.update(suppressed=["b:list"], creating={"b:list": {"before": ["b"], "fields": record["fields"]}},
+                      updating={"a:list": {"uid": "a", "before": ["a"], "fields": record["fields"]}})
+        state["ignored"] = {"a:list": ["history"]}
+        state["records"]["retired"] = {**record, "retired": True}
+        self.store.set(old_key, state)
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.assertTrue(self.engine.extend_targets(self.targets, extended))
+        copied = self.store.get(self.engine.state_key(extended))
+        self.assertEqual(copied["records"], state["records"])
+        self.assertEqual(copied["ignored"], state["ignored"])
+        self.assertEqual(copied["joining"], {"cookidoo:shopping": ["a:list", "b:list"]})
+        self.assertEqual(self.store.get(old_key), state)
+        copied["sentinel"] = "newer destination"
+        self.store.set(self.engine.state_key(extended), copied)
+        self.assertFalse(self.engine.extend_targets(self.targets, extended))
+        self.assertEqual(self.store.get(self.engine.state_key(extended)), copied)
+        self.assertFalse(self.engine.extend_targets(self.targets, self.targets))
+        self.assertFalse(self.engine.extend_targets(self.targets, self.targets[:1]))
+        replacement = [self.targets[0], {"provider": "c", "list_id": "other"}]
+        self.assertFalse(self.engine.extend_targets(self.targets, replacement))
+
+    async def test_join_adopts_live_matches_one_to_one_preserving_duplicate_occurrences(self):
+        a = FakeConnector(Item("a1", "Milch", "1 l"), Item("a2", "Milch", "1 l"))
+        b = FakeConnector(Item("b1", "Milch", "1 l"), Item("b2", "Milch", "1 l"))
+        await self.run_pair(a, b)
+        a.calls.clear(); b.calls.clear()
+        c = FakeConnector(Item("c1", "MILCH", "1 l"), Item("c2", "Milch", "1 l"), Item("c3", "Milch", "1 l"))
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertEqual((result["added"], result["updated"]), (2, 0))
+        self.assertEqual((len(a.items), len(b.items), len(c.items)), (3, 3, 3))
+        self.assertFalse(c.calls)
+        joined = self.store.get(self.engine.state_key(extended))
+        self.assertNotIn("joining", joined)
+        self.assertEqual(len(joined["records"]), 3)
+        self.restart()
+        again = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertEqual((again["added"], again["updated"]), (0, 0))
+
+    async def test_extension_commits_selection_with_ledger_or_rolls_both_back(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        old_settings = {"enabled": True, "targets": self.targets}
+        new_settings = {"enabled": True, "targets": extended}
+        self.store.set("sync_settings", old_settings)
+        destination = self.engine.state_key(extended)
+        self.store._db.execute("CREATE TRIGGER reject_new_ledger BEFORE INSERT ON settings "
+            f"WHEN NEW.key='{destination}' BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END")
+        self.store._db.commit()
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.engine.extend_targets(self.targets, extended, settings=new_settings)
+        self.assertEqual(self.store.get("sync_settings"), old_settings)
+        self.assertIsNone(self.store.get(destination))
+        self.store._db.execute("DROP TRIGGER reject_new_ledger")
+        self.store._db.commit()
+        self.assertTrue(self.engine.extend_targets(self.targets, extended, settings=new_settings))
+        self.assertEqual(self.store.get("sync_settings"), new_settings)
+        self.assertIn("joining", self.store.get(destination))
+        self.store.set(destination, {"sentinel": "existing destination"})
+        self.assertFalse(self.engine.extend_targets(self.targets, extended, settings=old_settings))
+        self.assertEqual(self.store.get(destination), {"sentinel": "existing destination"})
+        self.assertEqual(self.store.get("sync_settings"), old_settings)
+
+    async def test_join_matches_current_completed_refs_and_ignores_unmatched_history(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        a.change("a", completed=True)
+        b.change("b", completed=True)
+        c = FakeConnector(Item("matching", "Milch", completed=True), Item("historic", "Alt", completed=True))
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertEqual((result["added"], result["updated"]), (0, 0))
+        state = self.store.get(self.engine.state_key(extended))
+        self.assertEqual(len(state["records"]), 1)
+        self.assertIn("historic", state["ignored"]["cookidoo:shopping"])
+        self.assertEqual(next(iter(state["records"].values()))["refs"]["cookidoo:shopping"], "matching")
+
+    async def test_join_never_reuses_retired_records_or_records_with_no_live_old_ref(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        state_key = self.engine.state_key(self.targets)
+        state = self.store.get(state_key)
+        old_id = next(iter(state["records"]))
+        record = state["records"][old_id]
+        record["retired"] = True
+        state["records"]["missing"] = {**record, "retired": False,
+            "refs": {"a:list": "gone-a", "b:list": "gone-b"}, "suppressed": ["a:list", "b:list"]}
+        self.store.set(state_key, state)
+        c = FakeConnector(Item("c", "Milch"))
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        result = self.store.get(self.engine.state_key(extended))
+        self.assertNotIn("cookidoo:shopping", result["records"][old_id]["refs"])
+        self.assertNotIn("cookidoo:shopping", result["records"]["missing"]["refs"])
+        self.assertTrue(any(record["refs"].get("cookidoo:shopping") == "c"
+                            for key, record in result["records"].items() if key not in (old_id, "missing")))
+
+    async def test_join_marker_survives_failed_reads_and_ambiguous_prior_creates(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector()
+        b.fail_add_after_write = True
+        with self.assertRaises(ConnectorError):
+            await self.run_pair(a, b)
+        original_uid = next(iter(b.items))
+        b.items["duplicate"] = Item("duplicate", "Milch")
+        c = FakeConnector(Item("c", "Milch"))
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        c.unavailable = True
+        with self.assertRaises(ConnectorError):
+            await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertIn("joining", self.store.get(self.engine.state_key(extended)))
+        c.unavailable = False
+        result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertFalse(result["ok"])
+        self.assertIn("joining", self.store.get(self.engine.state_key(extended)))
+        self.assertFalse(c.calls)
+        del b.items["duplicate"]
+        self.restart()
+        result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+        self.assertTrue(result["ok"])
+        self.assertNotIn("joining", self.store.get(self.engine.state_key(extended)))
+        record = next(iter(self.store.get(self.engine.state_key(extended))["records"].values()))
+        self.assertEqual(record["refs"]["b:list"], original_uid)
+        self.assertEqual(record["refs"]["cookidoo:shopping"], "c")
+        self.assertEqual(len(b.items), 1)
+        self.assertFalse(c.calls)
+
+    async def test_join_does_not_restore_orphaned_records_into_an_empty_new_list(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        a.items.clear(); b.items.clear()
+        c = FakeConnector()
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        for _ in range(2):
+            result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c})
+            self.assertEqual(result["added"], 0)
+            self.assertFalse(c.items)
+            self.restart()
+
+    async def test_old_pending_deletion_cannot_remove_or_reimport_a_new_sources_item(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Milch"))
+        await self.run_pair(a, b)
+        a.items.clear()
+        c = FakeConnector(Item("c", "Milch"))
+        extended = [*self.targets, {"provider": "cookidoo", "list_id": "shopping"}]
+        self.engine.extend_targets(self.targets, extended)
+        for _ in range(2):
+            result = await self.engine.run(extended, {"a": a, "b": b, "cookidoo": c}, propagate_deletions=True)
+            self.assertFalse(result["ok"])
+            self.assertEqual((result["added"], result["removed"]), (0, 0))
+            self.assertEqual(set(c.items), {"c"})
+            self.assertIn("joining", self.store.get(self.engine.state_key(extended)))
+            self.restart()
+
+    async def test_provider_diagnostics_count_real_reads_and_bidirectional_writes_only(self):
+        a, b = FakeConnector(Item("a", "Milch")), FakeConnector(Item("b", "Brot"))
+        result = await self.run_pair(a, b)
+        self.assertEqual(result["providers"], {
+            "a": {"read": 1, "added": 1, "updated": 0, "removed": 0},
+            "b": {"read": 1, "added": 1, "updated": 0, "removed": 0}})
+        a.change("a", completed=True)
+        b.change("b", completed=True)
+        result = await self.run_pair(a, b)
+        self.assertEqual(result["providers"], {
+            "a": {"read": 2, "added": 0, "updated": 1, "removed": 0},
+            "b": {"read": 2, "added": 0, "updated": 1, "removed": 0}})
+        del a.items["a"]
+        result = await self.run_pair(a, b, propagate_deletions=True)
+        self.assertEqual(result["providers"]["b"]["removed"], 1)
+        self.assertEqual(result["providers"]["a"]["removed"], 0)
+
     async def test_immutable_recipe_checkbox_syncs_but_quantity_and_delete_conflict(self):
         a = FakeConnector(Item("recipe", "Mehl", "250 g", editable=False, deletable=False))
         b = FakeConnector(Item("custom", "Mehl", "250 g"))
@@ -194,6 +377,43 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         result = await self.run_pair(a, b, propagate_deletions=True)
         self.assertFalse(result["ok"])
         self.assertIn("recipe", a.items)
+
+    async def test_recipe_source_name_and_quantity_edits_flow_outward_without_recipe_writes(self):
+        a = FakeConnector(Item("recipe", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("copy", "Mehl", "250 g"))
+        await self.run_pair(a, b)
+        a.change("recipe", name="Dinkelmehl", description="500 g")
+        result = await self.run_pair(a, b)
+        self.assertTrue(result["ok"])
+        self.assertEqual(b.items["copy"].fields(), a.items["recipe"].fields())
+        self.assertEqual(result["providers"]["a"]["updated"], 0)
+        self.assertEqual(result["providers"]["b"]["updated"], 1)
+        self.assertFalse(a.calls)
+        self.restart()
+        again = await self.run_pair(a, b)
+        self.assertEqual((again["added"], again["updated"]), (0, 0))
+
+    async def test_recipe_source_quantity_and_remote_checkbox_merge_without_readonly_label_write(self):
+        a = FakeConnector(Item("recipe", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("copy", "Mehl", "250 g"))
+        await self.run_pair(a, b)
+        a.change("recipe", description="500 g")
+        b.change("copy", completed=True)
+        result = await self.run_pair(a, b)
+        self.assertTrue(result["ok"])
+        self.assertEqual(a.items["recipe"].fields(), {"name": "Mehl", "description": "500 g", "completed": True})
+        self.assertEqual(b.items["copy"].fields(), a.items["recipe"].fields())
+        self.assertEqual(a.calls, [("update", "recipe", {"completed": True})])
+
+    async def test_recipe_source_change_cannot_overwrite_another_protected_recipe(self):
+        a = FakeConnector(Item("a", "Mehl", "250 g", editable=False, deletable=False))
+        b = FakeConnector(Item("b", "Mehl", "250 g", editable=False, deletable=False))
+        await self.run_pair(a, b)
+        a.change("a", description="500 g")
+        result = await self.run_pair(a, b)
+        self.assertFalse(result["ok"])
+        self.assertEqual((a.items["a"].description, b.items["b"].description), ("500 g", "250 g"))
+        self.assertFalse(a.calls + b.calls)
 
     async def test_unknown_create_adopts_one_candidate_after_restart_without_retry(self):
         a, b = FakeConnector(Item("a", "Milch", "1 l")), FakeConnector()
